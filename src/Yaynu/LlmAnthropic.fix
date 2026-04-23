@@ -1,0 +1,9 @@
+module Yaynu.LlmAnthropic;
+
+import Yaynu.LlmAnthropic.JsonBridge;
+import Yaynu.LlmAnthropic.Convert;
+import Yaynu.LlmAnthropic.Stream;
+import Yaynu.LlmAnthropic.Provider;
+
+version : String;
+version = "0.1.0";

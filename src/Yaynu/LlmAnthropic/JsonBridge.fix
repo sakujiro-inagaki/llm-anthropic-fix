@@ -1,0 +1,54 @@
+// Internal bridge between Minilib's `Json` type (used on the wire) and
+// llm-fix's `JsonValue` type (used on the public API surface). Kept
+// internal so callers of `Yaynu.LlmAnthropic` never need to import
+// Minilib themselves.
+module Yaynu.LlmAnthropic.JsonBridge;
+
+import Yaynu.Llm.Json;
+
+import Minilib.Encoding.Json;
+import Minilib.Encoding.Json.JsonDecoder;
+import Minilib.Encoding.Json.JsonEncoder;
+import Minilib.Collection.OrderedMap;
+
+// Minilib `Json` → llm-fix `JsonValue`. Total: every variant maps
+// 1:1. Object key iteration order is preserved (Minilib's
+// `OrderedMap` already iterates in insertion order).
+from_minilib : Json -> JsonValue;
+from_minilib = |j| match j {
+    null() => JsonValue::null_v(),
+    bool(b) => JsonValue::bool_v(b),
+    number(n) => JsonValue::number_v(n),
+    string(s) => JsonValue::string_v(s),
+    array(xs) => JsonValue::array_v(xs.to_iter.map(from_minilib).to_array),
+    object(om) => JsonValue::object_v(
+        om.to_iter.map(|(k, v)| (k, from_minilib(v))).to_array
+    )
+};
+
+// llm-fix `JsonValue` → Minilib `Json`. Total inverse of
+// `from_minilib` for every representable value. Object key order is
+// preserved on the way out.
+to_minilib : JsonValue -> Json;
+to_minilib = |v| match v {
+    null_v(_) => Json::null(),
+    bool_v(b) => Json::bool(b),
+    number_v(n) => Json::number(n),
+    string_v(s) => Json::string(s),
+    array_v(xs) => Json::array(xs.to_iter.map(to_minilib).to_array),
+    object_v(kvs) => Minilib.Encoding.Json::to_object(
+        kvs.to_iter.map(|(k, w)| (k, to_minilib(w))).to_array
+    )
+};
+
+// Parse a JSON string into a `JsonValue` via Minilib's parser.
+parse_to_value : String -> Result ErrMsg JsonValue;
+parse_to_value = |s| (
+    let j = *JsonDecoder::decode(s);
+    ok $ from_minilib(j)
+);
+
+// Serialize a `JsonValue` to a compact JSON string via Minilib's
+// encoder.
+value_to_string : JsonValue -> String;
+value_to_string = |v| JsonEncoder::encode(to_minilib(v));

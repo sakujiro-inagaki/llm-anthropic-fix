@@ -1,0 +1,463 @@
+// Anthropic Messages API provider.
+//
+// Implements `llm-fix`'s `LlmProvider` trait against
+// `https://api.anthropic.com/v1/messages`.
+module Yaynu.LlmAnthropic.Provider;
+
+import Yaynu.Llm.Provider;
+import Yaynu.Llm.Request;
+import Yaynu.Llm.Response;
+import Yaynu.Llm.Stream;
+import Yaynu.Llm.Error;
+
+import Yaynu.Http.Body;
+import Yaynu.Http.Client;
+import Yaynu.Http.Connection;
+import Yaynu.Http.Headers;
+import Yaynu.Http.Method;
+import Yaynu.Http.Parser;
+import Yaynu.Http.Request;
+import Yaynu.Http.Response;
+import Yaynu.Http.Status;
+
+import Yaynu.Url;
+
+import Yaynu.Ssec;
+
+import Yaynu.LlmAnthropic.Convert;
+import Yaynu.LlmAnthropic.Stream;
+
+import Minilib.Common.IORef;
+
+// Configuration value carrying the API key, base URL, version
+// header, and the underlying HTTP client (whose pool keeps TLS
+// sessions warm across calls).
+type AnthropicProvider = box struct {
+    api_key : String,
+    base_url : Url,
+    api_version : String,
+    http_client : Client,
+    beta_features : Array String
+};
+
+namespace AnthropicProvider {
+
+    _default_base_url_str : String;
+    _default_base_url_str = "https://api.anthropic.com";
+
+    _default_api_version : String;
+    _default_api_version = "2023-06-01";
+
+    // The default base URL is a compile-time constant. If the
+    // built-in URL parser ever rejects it we want to fail loudly at
+    // startup rather than smuggle a placeholder around the system.
+    _default_base_url : Url;
+    _default_base_url = match Url::parse(_default_base_url_str) {
+        ok(u) => u,
+        err(m) => undefined("Yaynu.LlmAnthropic: default base URL did not parse: " + m)
+    };
+
+    // Construct a provider from an API key alone. All other fields
+    // take their documented defaults.
+    //
+    // The fresh `Client` allocates its keep-alive pool through
+    // `IO::unsafe_perform`. This mirrors `ssec-fix`'s `EventSource::make`
+    // and is safe because the pool's only mutable resource is its
+    // socket cell, which carries its own destructor.
+    make : String -> AnthropicProvider;
+    make = |api_key| (
+        let client = IO::unsafe_perform(Client::make(()));
+        AnthropicProvider {
+            api_key : api_key,
+            base_url : _default_base_url,
+            api_version : _default_api_version,
+            http_client : client,
+            beta_features : []
+        }
+    );
+
+    // Override the base URL. Parses the input; on a parse failure we
+    // panic — `with_base_url` is a builder that the caller controls,
+    // and silently keeping the previous URL would obscure the bug.
+    with_base_url : String -> AnthropicProvider -> AnthropicProvider;
+    with_base_url = |s, p| (
+        let url = match Url::parse(s) {
+            ok(u) => u,
+            err(m) => undefined("Yaynu.LlmAnthropic.with_base_url: invalid URL '" + s + "': " + m)
+        };
+        p.set_base_url(url)
+    );
+
+    // Override the `anthropic-version` header value.
+    with_api_version : String -> AnthropicProvider -> AnthropicProvider;
+    with_api_version = |v, p| p.set_api_version(v);
+
+    // Replace the underlying `httpc-fix` client (e.g. with one
+    // configured for a custom CA bundle or a longer timeout).
+    with_http_client : Client -> AnthropicProvider -> AnthropicProvider;
+    with_http_client = |c, p| p.set_http_client(c);
+
+    // Append a beta-feature flag. Repeated calls accumulate in the
+    // order they were called; the headers builder will eventually
+    // join them with commas for the `anthropic-beta` request header.
+    with_beta : String -> AnthropicProvider -> AnthropicProvider;
+    with_beta = |feature, p| p.mod_beta_features(|fs| fs.push_back(feature));
+
+    // Maximum bytes we are willing to buffer from a non-streaming
+    // response body. Anthropic responses for `max_tokens = 4096` sit
+    // in the few-hundred-KB range; 16 MiB is comfortable headroom
+    // and bounds memory in the misbehaving-proxy case (design D10).
+    _max_response_bytes : I64;
+    _max_response_bytes = 16 * 1024 * 1024;
+
+    // Build the POST URL for the messages endpoint by overriding the
+    // path of the configured base URL. We do not attempt to join with
+    // any pre-existing path on `base_url` — the spec narrative is
+    // "POST {base_url}/v1/messages" and the field is documented as a
+    // host-root URL.
+    //
+    // Exposed for the round-trip verification test (12.4); not part
+    // of the public surface — callers should never need to compute
+    // this themselves.
+    messages_url : AnthropicProvider -> Url;
+    messages_url = |p| p.@base_url.set_path("/v1/messages").set_query(Option::none());
+
+    // Assemble request headers. `anthropic-beta` is emitted only
+    // when at least one beta feature is configured; an empty header
+    // would be a wire-level no-op but Anthropic prefers it absent.
+    //
+    // Exposed for the round-trip verification test (12.4); see
+    // `messages_url` above for the rationale.
+    build_headers : AnthropicProvider -> Headers;
+    build_headers = |p| (
+        let h = Headers::empty
+            .set("x-api-key", p.@api_key)
+            .set("anthropic-version", p.@api_version)
+            .set("content-type", "application/json");
+        if p.@beta_features.get_size == 0 {
+            h
+        } else {
+            h.set("anthropic-beta", _join_csv(p.@beta_features))
+        }
+    );
+
+    // Backwards-compatible aliases used internally; new callers
+    // should prefer `messages_url` / `build_headers`.
+    _messages_url : AnthropicProvider -> Url;
+    _messages_url = messages_url;
+
+    _build_headers : AnthropicProvider -> Headers;
+    _build_headers = build_headers;
+
+    _join_csv : Array String -> String;
+    _join_csv = |xs| xs.to_iter.join(",");
+
+    // Translate an `httpc` error message string into an `LlmError`,
+    // then throw via `IOFail`. Used by both `send` and `stream_send`.
+    _throw_network : String -> IOFail a;
+    _throw_network = |msg| throw $ LlmError::network(msg).to_string;
+
+    _throw_llm : LlmError -> IOFail a;
+    _throw_llm = |e| throw $ e.to_string;
+
+    // Read the body fully (capped at `_max_response_bytes`); on cap
+    // overflow surface as `LlmError::server_error`. Other read
+    // failures pass through as `network`.
+    _read_body_capped : Response HttpConnection -> IOFail (String, Response HttpConnection);
+    _read_body_capped = |resp| (
+        let r = *body_string(_max_response_bytes, resp).to_result.lift;
+        match r {
+            ok(v) => pure $ v,
+            err(msg) => (
+                if msg.find("limit exceeded", 0).is_some {
+                    _throw_llm(LlmError::server_error("response too large: " + msg))
+                };
+                _throw_network(msg)
+            )
+        }
+    );
+
+    // Cap on a single SSE event size. Anthropic events are typically
+    // sub-kilobyte; 1 MiB is comfortable headroom and bounds memory
+    // when a misbehaving proxy sends a never-ending data line.
+    _max_event_bytes : I64;
+    _max_event_bytes = 1024 * 1024;
+
+    // How many bytes to ask for at a time when the buffered frame
+    // queue is empty. Larger blocks amortize the syscall cost; the
+    // value isn't load-bearing because `read_body` returns whatever
+    // the framing yields and we run `split_frames` on the merged
+    // buffer regardless.
+    _stream_chunk_bytes : I64;
+    _stream_chunk_bytes = 8192;
+
+    // Build the iterator. Each `next` call runs `_advance_stream`
+    // through `IO::unsafe_perform`, then returns either `None`
+    // (end-of-stream), the next `(iter, IOFail SseEvent)` pair, or
+    // a one-shot error followed by a terminated iterator.
+    _make_stream_iter : IORef StreamSendState -> DynIterator (IOFail StreamEvent);
+    _make_stream_iter = |state_ref| (
+        DynIterator { next : |_| (
+            let r = IO::unsafe_perform(_advance_stream(state_ref));
+            match r {
+                eos() => Option::none(),
+                yield(ev) => Option::some((
+                    AnthropicProvider::_make_stream_iter(state_ref),
+                    pure $ ev
+                )),
+                failed(msg) => Option::some((
+                    AnthropicProvider::_terminated_iter,
+                    (throw $ msg : IOFail StreamEvent)
+                ))
+            }
+        ) }
+    );
+
+    _terminated_iter : DynIterator (IOFail StreamEvent);
+    _terminated_iter = DynIterator { next : |_| Option::none() };
+
+    // Drain buffered frames; if none yields an `SseEvent` whose
+    // `parse_event` returns `Some`, fetch more bytes from the
+    // response; loop until we yield one event or hit EOS.
+    _advance_stream : IORef StreamSendState -> IO StreamStep;
+    _advance_stream = |state_ref| (
+        let st = *state_ref.get;
+        if st.@terminated {
+            pure $ StreamStep::eos()
+        };
+        loop_m(st, |st|
+            // 1. Try to get an event from buffered frames.
+            let drained = _drain_one_event(st.@buffered, st.@accumulator);
+            match drained {
+                drain_yield((rest_frames, ev, acc1)) => (
+                    let st1 = st.set_buffered(rest_frames).set_accumulator(acc1);
+                    state_ref.IORef::set(st1);;
+                    break_m $ StreamStep::yield(ev)
+                ),
+                drain_failed(msg) => (
+                    state_ref.IORef::set(st.set_terminated(true));;
+                    _close_state(state_ref);;
+                    break_m $ StreamStep::failed(msg)
+                ),
+                drain_consumed_all(acc1) => (
+                    // No event fell out of buffered. Read more bytes.
+                    let st = st.set_buffered([]).set_accumulator(acc1);
+                    if st.@resp.is_none {
+                        break_m $ StreamStep::eos()
+                    };
+                    let resp = st.@resp.as_some;
+                    let read_r = *Yaynu.Http.Parser::read_body(_stream_chunk_bytes, resp).to_result;
+                    match read_r {
+                        err(msg) => (
+                            state_ref.IORef::set(st.set_terminated(true).set_resp(Option::none()));;
+                            // Best-effort close.
+                            let _ = *Response::close(resp);
+                            break_m $ StreamStep::failed(LlmError::network(msg).to_string)
+                        ),
+                        ok((bytes, resp1)) => (
+                            if bytes.get_size == 0 {
+                                // EOS: close and terminate.
+                                state_ref.IORef::set(st.set_terminated(true).set_resp(Option::none()));;
+                                let _ = *Response::close(resp1);
+                                break_m $ StreamStep::eos()
+                            };
+                            let new_carry = st.@carry.append(bytes);
+                            let (frames, leftover) = Yaynu.Ssec::split_frames(new_carry);
+                            let st1 = st
+                                .set_carry(leftover)
+                                .set_buffered(frames)
+                                .set_resp(Option::some(resp1));
+                            // Cap protection: if `leftover` is huge
+                            // and we're not finding frames, bail.
+                            if st1.@carry.get_size > _max_event_bytes {
+                                state_ref.IORef::set(st1.set_terminated(true).set_resp(Option::none()));;
+                                let _ = *Response::close(resp1);
+                                break_m $ StreamStep::failed(LlmError::server_error(
+                                    "SSE event size limit exceeded").to_string)
+                            };
+                            continue_m $ st1
+                        )
+                    }
+                )
+            }
+        )
+    );
+
+    // Pull events from the buffered frames until one of three things
+    // happens: a `StreamEvent` falls out (`drain_yield`), the parser
+    // errors (`drain_failed`), or the buffered queue runs dry without
+    // yielding an event (`drain_consumed_all`).
+    _drain_one_event : Array SseFrame -> Stream::Accumulator -> DrainResult;
+    _drain_one_event = |frames0, acc0| (
+        loop((frames0, acc0), |(frames, acc)|
+            let n = frames.get_size;
+            if n == 0 { break $ DrainResult::drain_consumed_all(acc) };
+            let head = frames.@(0);
+            let rest = Array::from_map(n - 1, |i| frames.@(i + 1));
+            match Yaynu.Ssec::frame_to_event(head) {
+                none() => continue $ (rest, acc),
+                some(sse) => (
+                    let pe = Stream::parse_event(sse.@event, sse.@data, acc);
+                    match pe {
+                        err(msg) => break $ DrainResult::drain_failed(msg),
+                        ok((opt_ev, acc1)) => match opt_ev {
+                            none() => continue $ (rest, acc1),
+                            some(ev) => break $ DrainResult::drain_yield((rest, ev, acc1))
+                        }
+                    }
+                )
+            }
+        )
+    );
+
+    // Best-effort close of the stored response. Silent if the cell
+    // already doesn't hold one.
+    _close_state : IORef StreamSendState -> IO ();
+    _close_state = |state_ref| (
+        let st = *state_ref.get;
+        match st.@resp {
+            none() => pure $ (),
+            some(r) => (
+                state_ref.IORef::set(st.set_resp(Option::none()));;
+                Response::close(r)
+            )
+        }
+    );
+}
+
+// State threaded through the streaming iterator's `next` calls:
+// the live response, the still-incomplete trailing bytes that
+// didn't make a full frame yet, the queue of complete frames we've
+// already split out, the `message_delta` accumulator, and a flag
+// that marks the iterator as fully drained (so further `next`
+// calls become quick-no-ops).
+type StreamSendState = box struct {
+    resp : Option (Response HttpConnection),
+    carry : Array U8,
+    buffered : Array SseFrame,
+    accumulator : Stream::Accumulator,
+    terminated : Bool
+};
+
+// Per-step outcome for `_advance_stream`. Kept here (not inside the
+// `AnthropicProvider` namespace) so the constructors can be
+// referenced without a full path inside the generator.
+type StreamStep = box union {
+    eos : (),
+    yield : StreamEvent,
+    failed : String
+};
+
+// Outcome of `_drain_one_event`.
+type DrainResult = box union {
+    drain_yield : (Array SseFrame, StreamEvent, Stream::Accumulator),
+    drain_failed : String,
+    drain_consumed_all : Stream::Accumulator
+};
+
+// Sync `send` and streaming `stream_send` are filled in by sections 6
+// and 9 of the implementation plan; they are stubbed here so that
+// `AnthropicProvider` participates in the trait from the start
+// without requiring file-order shuffling between sections.
+
+impl AnthropicProvider : LlmProvider {
+    send = |req, p| (
+        let url = AnthropicProvider::_messages_url(p);
+        let body_str = Convert::request_to_json(req, false);
+        let headers = AnthropicProvider::_build_headers(p);
+        // Build the request: set the body via `with_body_bytes` so
+        // `Content-Length` is auto-attached, then layer on our headers.
+        let http_req = (
+            let r = Request::make(Method::post(), url)
+                .with_body_string(body_str);
+            // Merge headers: user headers via `_build_headers` win.
+            headers.to_iter.fold(r, |kv, acc|
+                let (k, v) = kv;
+                acc.with_header(k, v)
+            )
+        );
+        let send_result = *p.@http_client.send(http_req).to_result.lift;
+        let (resp, _client) = *(match send_result {
+            ok(v) => pure $ v,
+            err(msg) => AnthropicProvider::_throw_network(msg)
+        });
+        let status_i = resp.@status.to_U16.to_I64;
+        if resp.@status.is_success {
+            let (body, resp) = *AnthropicProvider::_read_body_capped(resp);
+            Response::close(resp).lift;;
+            match Convert::parse_response(body) {
+                ok(parsed) => pure $ (parsed, p),
+                err(msg) => AnthropicProvider::_throw_llm(
+                    LlmError::server_error("malformed response: " + msg))
+            }
+        } else {
+            // Capture Retry-After before we move the response.
+            let retry_after = resp.get_header("Retry-After");
+            let body_r = *AnthropicProvider::_read_body_capped(resp).to_result.lift;
+            let body = match body_r {
+                ok((b, resp2)) => (
+                    let _ = IO::unsafe_perform(Response::close(resp2));
+                    b
+                ),
+                err(_) => ""
+            };
+            let llm_err = Convert::parse_error(status_i, body, retry_after);
+            AnthropicProvider::_throw_llm(llm_err)
+        }
+    );
+
+    stream_send = |req, p| (
+        let url = AnthropicProvider::_messages_url(p);
+        let body_str = Convert::request_to_json(req, true);
+        let headers = AnthropicProvider::_build_headers(p)
+            .set("accept", "text/event-stream");
+        let http_req = (
+            let r = Request::make(Method::post(), url)
+                .with_body_string(body_str);
+            headers.to_iter.fold(r, |kv, acc|
+                let (k, v) = kv;
+                acc.with_header(k, v)
+            )
+        );
+        let send_result = *p.@http_client.send(http_req).to_result.lift;
+        let (resp, _client) = *(match send_result {
+            ok(v) => pure $ v,
+            err(msg) => AnthropicProvider::_throw_network(msg)
+        });
+        let status_i = resp.@status.to_U16.to_I64;
+        if !resp.@status.is_success {
+            // Don't open the stream — drain the body, classify, throw.
+            let retry_after = resp.get_header("Retry-After");
+            let body_r = *AnthropicProvider::_read_body_capped(resp).to_result.lift;
+            let body = match body_r {
+                ok((b, resp2)) => (
+                    let _ = IO::unsafe_perform(Response::close(resp2));
+                    b
+                ),
+                err(_) => ""
+            };
+            let llm_err = Convert::parse_error(status_i, body, retry_after);
+            AnthropicProvider::_throw_llm(llm_err)
+        };
+        // 2xx: build the streaming iterator. State lives in an
+        // `IORef`; the iterator's `next` closure mutates it through
+        // `IO::unsafe_perform`, mirroring `ssec-fix`'s pattern.
+        let state_ref = *(IORef::make(StreamSendState {
+            resp : Option::some(resp),
+            carry : [],
+            buffered : [],
+            accumulator : Stream::Accumulator::empty,
+            terminated : false
+        }) : IO (IORef StreamSendState)).lift;
+        pure $ (AnthropicProvider::_make_stream_iter(state_ref), p)
+    );
+
+    capabilities = |_p| Capabilities {
+        supports_streaming : true,
+        supports_tools : true,
+        supports_images : true,
+        supports_system_prompt : true,
+        supports_prompt_caching : true,
+        max_context_tokens : Option::some(200000)
+    };
+}

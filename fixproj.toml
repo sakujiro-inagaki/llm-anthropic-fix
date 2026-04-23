@@ -1,0 +1,51 @@
+[general]
+name = "llm-anthropic"
+version = "0.1.0"
+fix_version = "1.3.0"
+license = "MIT"
+description = "Anthropic Messages API adapter for the llm-fix LlmProvider trait. Initially scoped to Yaynu under Yaynu.LlmAnthropic.*"
+
+[build]
+files = [
+    "src/Yaynu/LlmAnthropic.fix",
+    "src/Yaynu/LlmAnthropic/JsonBridge.fix",
+    "src/Yaynu/LlmAnthropic/Convert.fix",
+    "src/Yaynu/LlmAnthropic/Stream.fix",
+    "src/Yaynu/LlmAnthropic/Provider.fix",
+]
+
+[build.test]
+files = [
+    "tests/LlmAnthropicTest.fix",
+]
+
+# All sibling Yaynu libraries with annotated tags are pinned via `rev`
+# to the dereferenced tag commit. libgit2 (used by `fix deps`) trips on
+# annotated tags with `the requested type does not match the type in the
+# ODB`; the same workaround appears in ssec-fix's fixproj.toml for
+# httpc-fix's v0.2.0 tag.
+
+[[dependencies]]
+name = "llm"
+version = "0.1.0"
+git = { url = "https://github.com/sakujiro-inagaki/llm-fix.git" }
+
+[[dependencies]]
+name = "httpc"
+version = "0.2.0"
+git = { url = "https://github.com/sakujiro-inagaki/httpc-fix.git" }
+
+[[dependencies]]
+name = "ssec"
+version = "0.1.0"
+git = { url = "https://github.com/sakujiro-inagaki/ssec-fix.git" }
+
+[[dependencies]]
+name = "url"
+version = "0.1.0"
+git = { url = "https://github.com/sakujiro-inagaki/url-fix.git" }
+
+[[dependencies]]
+name = "minilib-json"
+version = "0.6.2"
+git = { url = "https://github.com/pt9999/fixlang-minilib-json.git" }

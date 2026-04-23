@@ -1,0 +1,385 @@
+// Pure conversions between llm-fix request/response values and the
+// Anthropic Messages API JSON wire shape. No IO; everything is a
+// total function on `String` / `JsonValue` / `Llm*` so the unit
+// tests can exercise the full surface without a network.
+module Yaynu.LlmAnthropic.Convert;
+
+import Yaynu.Llm.Json;
+import Yaynu.Llm.Role;
+import Yaynu.Llm.Content;
+import Yaynu.Llm.Tool;
+import Yaynu.Llm.Message;
+import Yaynu.Llm.Conversation;
+import Yaynu.Llm.Request;
+import Yaynu.Llm.Response;
+import Yaynu.Llm.Error;
+
+import Yaynu.LlmAnthropic.JsonBridge;
+
+import Minilib.Encoding.Json;
+import Minilib.Encoding.Json.JsonDecoder;
+import Minilib.Encoding.Json.JsonEncoder;
+import Minilib.Collection.OrderedMap;
+
+// ============================================================
+// Request encoding.
+// ============================================================
+
+// Encode an `LlmRequest` as compact Anthropic-Messages JSON. The
+// `stream` flag is forced by the caller (`Provider::send` passes
+// `false`, `Provider::stream_send` passes `true`); the request's
+// own `stream` field is ignored — the method choice is the source
+// of truth (design D7).
+request_to_json : LlmRequest -> Bool -> String;
+request_to_json = |req, stream_flag| (
+    let pairs : Array (String, JsonValue) = [];
+    let pairs = pairs.push_back(("model", JsonValue::string_v(req.@model)));
+    let pairs = pairs.push_back(("max_tokens", _i64_to_jv(req.@max_tokens)));
+    let pairs = pairs.push_back(("messages", _encode_messages(req.@conversation.@messages)));
+    // Optional system field, top-level not as a message.
+    let pairs = match req.@conversation.@system {
+        none() => pairs,
+        some(s) => pairs.push_back(("system", JsonValue::string_v(s)))
+    };
+    // Sampling knobs — emit only when set.
+    let pairs = match req.@temperature {
+        none() => pairs,
+        some(t) => pairs.push_back(("temperature", JsonValue::number_v(t)))
+    };
+    let pairs = match req.@top_p {
+        none() => pairs,
+        some(t) => pairs.push_back(("top_p", JsonValue::number_v(t)))
+    };
+    let pairs = match req.@top_k {
+        none() => pairs,
+        some(t) => pairs.push_back(("top_k", _i64_to_jv(t)))
+    };
+    let pairs = if req.@stop_sequences.get_size > 0 {
+        pairs.push_back(("stop_sequences", JsonValue::array_v(
+            req.@stop_sequences.to_iter.map(JsonValue::string_v).to_array
+        )))
+    } else { pairs };
+    // Tools: emit `tools` only when non-empty (no `[]` placeholder).
+    let pairs = if req.@tools.get_size > 0 {
+        pairs.push_back(("tools", JsonValue::array_v(
+            req.@tools.to_iter.map(_encode_tool).to_array
+        )))
+    } else { pairs };
+    let pairs = pairs.push_back(("stream", JsonValue::bool_v(stream_flag)));
+    JsonBridge::value_to_string(JsonValue::object_v(pairs))
+);
+
+// Integer-as-JSON-number helper: `JsonValue::number_v` is `F64`, but
+// the Anthropic API expects integer values for `max_tokens` /
+// `top_k` to serialize without a fractional part. The Minilib
+// encoder formats integral `F64`s as `123` rather than `123.0`, so
+// using `number_v(n.to_F64)` is sufficient.
+_i64_to_jv : I64 -> JsonValue;
+_i64_to_jv = |n| JsonValue::number_v(n.to_F64);
+
+// Encode the messages array, collapsing any `role: tool` entries
+// into a synthetic `role: user` entry whose content is the
+// underlying tool_result parts (in order). User and assistant
+// messages pass through unchanged.
+_encode_messages : Array Message -> JsonValue;
+_encode_messages = |msgs| (
+    JsonValue::array_v(
+        msgs.to_iter.map(_encode_message).to_array
+    )
+);
+
+_encode_message : Message -> JsonValue;
+_encode_message = |m| (
+    let role_str = if m.@role.is_tool {
+        // Anthropic carries tool results inside a user message.
+        "user"
+    } else {
+        m.@role.to_string
+    };
+    JsonValue::object_v([
+        ("role", JsonValue::string_v(role_str)),
+        ("content", JsonValue::array_v(
+            m.@content.to_iter.map(_encode_content_part).to_array
+        ))
+    ])
+);
+
+// Encode one `ContentPart`. `tool_use.input` and `tool.input_schema`
+// are passed through `JsonBridge::to_minilib` (via `JsonValue` →
+// `JsonValue` identity); the encoder emits them as-is.
+_encode_content_part : ContentPart -> JsonValue;
+_encode_content_part = |c| match c {
+    text(s) => JsonValue::object_v([
+        ("type", JsonValue::string_v("text")),
+        ("text", JsonValue::string_v(s))
+    ]),
+    image(p) => JsonValue::object_v([
+        ("type", JsonValue::string_v("image")),
+        ("source", _encode_image_source(p))
+    ]),
+    tool_use(tu) => JsonValue::object_v([
+        ("type", JsonValue::string_v("tool_use")),
+        ("id", JsonValue::string_v(tu.@id)),
+        ("name", JsonValue::string_v(tu.@name)),
+        ("input", tu.@input)
+    ]),
+    tool_result(tr) => (
+        let base = [
+            ("type", JsonValue::string_v("tool_result")),
+            ("tool_use_id", JsonValue::string_v(tr.@tool_use_id)),
+            ("content", JsonValue::string_v(tr.@content))
+        ];
+        // Per spec we always have a Bool `is_error` field in
+        // `ToolResult`. Emit it always — the spec wording "only
+        // when set" applies to the legacy Anthropic optionality;
+        // on `llm-fix`'s side a missing flag is encoded as `false`,
+        // so always emitting it is honest.
+        let with_err = base.push_back(("is_error", JsonValue::bool_v(tr.@is_error)));
+        JsonValue::object_v(with_err)
+    )
+};
+
+_encode_image_source : ImagePart -> JsonValue;
+_encode_image_source = |p| (
+    match p.@source {
+        base64(s) => JsonValue::object_v([
+            ("type", JsonValue::string_v("base64")),
+            ("media_type", JsonValue::string_v(p.@media_type)),
+            ("data", JsonValue::string_v(s))
+        ]),
+        url(u) => JsonValue::object_v([
+            ("type", JsonValue::string_v("url")),
+            ("url", JsonValue::string_v(u))
+        ])
+    }
+);
+
+_encode_tool : Tool -> JsonValue;
+_encode_tool = |t| (
+    let pairs : Array (String, JsonValue) = [
+        ("name", JsonValue::string_v(t.@name))
+    ];
+    // `Tool::description` is `String` (not `Option`) in `llm-fix`;
+    // we treat the empty string as "absent" to match Anthropic's
+    // schema and to keep the JSON small.
+    let pairs = if t.@description == "" {
+        pairs
+    } else {
+        pairs.push_back(("description", JsonValue::string_v(t.@description)))
+    };
+    let pairs = pairs.push_back(("input_schema", t.@input_schema));
+    JsonValue::object_v(pairs)
+);
+
+// ============================================================
+// Response decoding.
+// ============================================================
+
+// Parse an Anthropic Messages API success body (JSON string) into
+// an `LlmResponse`. Failures (malformed JSON, unknown content
+// `type`) come back as `Err` with a descriptive message.
+parse_response : String -> Result ErrMsg LlmResponse;
+parse_response = |body| (
+    let j = *JsonDecoder::decode(body);
+    let v = JsonBridge::from_minilib(j);
+    let model = v.get("model").map_or("", |m| m.as_string.as_some_or(""));
+    let stop_reason = _decode_stop_reason(v.get("stop_reason"));
+    let stop_sequence = match v.get("stop_sequence") {
+        none() => Option::none(),
+        some(jv) => match jv {
+            string_v(s) => Option::some(s),
+            _ => Option::none()
+        }
+    };
+    let usage = _decode_usage(v.get("usage"));
+    let content_arr = match v.get("content") {
+        none() => [],
+        some(jv) => jv.as_array.as_some_or([])
+    };
+    let content = *_decode_content_array(content_arr);
+    ok $ LlmResponse {
+        content : content,
+        stop_reason : stop_reason,
+        stop_sequence : stop_sequence,
+        usage : usage,
+        model : model
+    }
+);
+
+_decode_stop_reason : Option JsonValue -> StopReason;
+_decode_stop_reason = |o| match o {
+    none() => StopReason::other(""),
+    some(jv) => match jv {
+        string_v(s) => (
+            if s == "end_turn" { StopReason::end_turn() };
+            if s == "max_tokens" { StopReason::max_tokens() };
+            if s == "stop_sequence" { StopReason::stop_sequence() };
+            if s == "tool_use" { StopReason::tool_use() };
+            StopReason::other(s)
+        ),
+        null_v(_) => StopReason::other(""),
+        _ => StopReason::other("")
+    }
+};
+
+_decode_usage : Option JsonValue -> Usage;
+_decode_usage = |o| (
+    let lookup = |key, jv| match jv.get(key) {
+        none() => 0,
+        some(v) => v.as_int.as_some_or(0)
+    };
+    match o {
+        none() => Usage {
+            input_tokens : 0,
+            output_tokens : 0,
+            cache_read_input_tokens : 0,
+            cache_creation_input_tokens : 0
+        },
+        some(jv) => Usage {
+            input_tokens : lookup("input_tokens", jv),
+            output_tokens : lookup("output_tokens", jv),
+            cache_read_input_tokens : lookup("cache_read_input_tokens", jv),
+            cache_creation_input_tokens : lookup("cache_creation_input_tokens", jv)
+        }
+    }
+);
+
+_decode_content_array : Array JsonValue -> Result ErrMsg (Array ContentPart);
+_decode_content_array = |xs| (
+    xs.to_iter.fold_m([], |jv, acc|
+        let part = *_decode_content_part(jv);
+        ok $ acc.push_back(part)
+    )
+);
+
+_decode_content_part : JsonValue -> Result ErrMsg ContentPart;
+_decode_content_part = |jv| (
+    let ty = jv.get("type").map_or("",
+        |t| t.as_string.as_some_or(""));
+    if ty == "text" {
+        let text = jv.get("text").map_or("",
+            |t| t.as_string.as_some_or(""));
+        ok $ ContentPart::text(text)
+    } else if ty == "tool_use" {
+        let id = jv.get("id").map_or("",
+            |t| t.as_string.as_some_or(""));
+        let name = jv.get("name").map_or("",
+            |t| t.as_string.as_some_or(""));
+        // `input` always decodes to an object_v — even `{}` becomes
+        // `JsonValue::object_v []` rather than null.
+        let input = match jv.get("input") {
+            none() => JsonValue::object_v([]),
+            some(v) => match v {
+                object_v(_) => v,
+                null_v(_) => JsonValue::object_v([]),
+                _ => v
+            }
+        };
+        ok $ ContentPart::tool_use(ToolUse {
+            id : id, name : name, input : input
+        })
+    } else {
+        err $ "unknown content type: '" + ty + "'"
+    }
+);
+
+// ============================================================
+// HTTP error mapping.
+// ============================================================
+
+// Map an HTTP status + response body + optional `Retry-After`
+// header into a structured `LlmError`. Prefers the body's
+// `error.type` classification; falls back to status class when the
+// body is not JSON or doesn't carry an `error.type`.
+parse_error : I64 -> String -> Option String -> LlmError;
+parse_error = |status, body, retry_after| (
+    let err_type_msg = _extract_error_type_msg(body);
+    match err_type_msg {
+        some((etype, message)) => _classify_anthropic_error(status, etype, message, retry_after),
+        none() => _classify_status(status, body, retry_after)
+    }
+);
+
+_extract_error_type_msg : String -> Option (String, String);
+_extract_error_type_msg = |body| (
+    let parsed = JsonDecoder::decode(body);
+    match parsed {
+        err(_) => Option::none(),
+        ok(j) => (
+            let v = JsonBridge::from_minilib(j);
+            let e = v.get("error");
+            match e {
+                none() => Option::none(),
+                some(ev) => (
+                    let et = ev.get("type").map_or("",
+                        |t| t.as_string.as_some_or(""));
+                    let em = ev.get("message").map_or("",
+                        |t| t.as_string.as_some_or(""));
+                    if et == "" {
+                        Option::none()
+                    } else {
+                        Option::some((et, em))
+                    }
+                )
+            }
+        )
+    }
+);
+
+_classify_anthropic_error : I64 -> String -> String -> Option String -> LlmError;
+_classify_anthropic_error = |_status, etype, message, retry_after| (
+    if etype == "authentication_error" || etype == "permission_error" {
+        LlmError::authentication(message)
+    };
+    if etype == "not_found_error" {
+        LlmError::model_not_found(message)
+    };
+    if etype == "invalid_request_error" {
+        if message.find("context_length_exceeded", 0).is_some {
+            LlmError::context_length_exceeded(message)
+        };
+        LlmError::invalid_request(message)
+    };
+    if etype == "rate_limit_error" {
+        LlmError::rate_limited(RateLimitInfo {
+            retry_after_ms : _retry_after_to_ms(retry_after),
+            message : message
+        })
+    };
+    if etype == "api_error" || etype == "overloaded_error" {
+        LlmError::server_error(message)
+    };
+    LlmError::other(etype + ": " + message)
+);
+
+_classify_status : I64 -> String -> Option String -> LlmError;
+_classify_status = |status, body, retry_after| (
+    if status == 401 || status == 403 {
+        LlmError::authentication(body)
+    };
+    if status == 404 {
+        LlmError::model_not_found(body)
+    };
+    if status == 429 {
+        LlmError::rate_limited(RateLimitInfo {
+            retry_after_ms : _retry_after_to_ms(retry_after),
+            message : body
+        })
+    };
+    if status >= 500 && status < 600 {
+        LlmError::server_error("HTTP " + status.to_string + ": unparseable body")
+    };
+    LlmError::invalid_request("HTTP " + status.to_string + ": " + body)
+);
+
+_retry_after_to_ms : Option String -> Option I64;
+_retry_after_to_ms = |o| match o {
+    none() => Option::none(),
+    some(s) => (
+        let parsed : Result ErrMsg I64 = FromString::from_string(s.strip_spaces);
+        match parsed {
+            ok(n) => Option::some(n * 1000),
+            err(_) => Option::none()
+        }
+    )
+};

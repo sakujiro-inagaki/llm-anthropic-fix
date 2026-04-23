@@ -1,0 +1,939 @@
+module Test;
+
+import Yaynu.Llm;
+import Yaynu.Llm.Role;
+import Yaynu.Llm.Json;
+import Yaynu.Llm.Content;
+import Yaynu.Llm.Tool;
+import Yaynu.Llm.Message;
+import Yaynu.Llm.Conversation;
+import Yaynu.Llm.Request;
+import Yaynu.Llm.Response;
+import Yaynu.Llm.Stream;
+import Yaynu.Llm.Error;
+import Yaynu.Llm.Provider;
+
+import Yaynu.LlmAnthropic;
+import Yaynu.LlmAnthropic.JsonBridge;
+import Yaynu.LlmAnthropic.Convert;
+import Yaynu.LlmAnthropic.Stream;
+import Yaynu.LlmAnthropic.Provider;
+
+import Yaynu.Url;
+import Yaynu.Http.Headers;
+
+import Minilib.Encoding.Json;
+
+// ---- helpers ----
+
+_check : String -> Bool -> IO ();
+_check = |label, ok| (
+    if ok {
+        println("PASS " + label)
+    } else {
+        println("FAIL " + label)
+    }
+);
+
+_check_eq : [a : Eq, a : ToString] String -> a -> a -> IO ();
+_check_eq = |label, lhs, rhs| (
+    if lhs == rhs {
+        println("PASS " + label)
+    } else {
+        println("FAIL " + label + ": expected " + rhs.to_string + ", got " + lhs.to_string)
+    }
+);
+
+// ============================================================
+// JsonBridge round-trip fixtures.
+// ============================================================
+
+// Six fixtures cover every representable variant.
+_fixtures : Array JsonValue;
+_fixtures = [
+    JsonValue::null_v(),
+    JsonValue::bool_v(true),
+    JsonValue::bool_v(false),
+    JsonValue::number_v(42.5),
+    JsonValue::string_v("hello"),
+    JsonValue::array_v([
+        JsonValue::number_v(1.0),
+        JsonValue::bool_v(true),
+        JsonValue::null_v(),
+        JsonValue::string_v("x")
+    ]),
+    JsonValue::object_v([
+        ("level1", JsonValue::object_v([
+            ("level2", JsonValue::object_v([
+                ("level3", JsonValue::array_v([
+                    JsonValue::number_v(1.0), JsonValue::number_v(2.0)
+                ]))
+            ]))
+        ]))
+    ])
+];
+
+test_json_bridge_to_from_minilib_round_trip : IO ();
+test_json_bridge_to_from_minilib_round_trip = (
+    _fixtures.to_iter.fold_m((), |v, _u|
+        let v2 = JsonBridge::from_minilib(JsonBridge::to_minilib(v));
+        _check("from_minilib(to_minilib(v)) == v for " + v.to_debug_string,
+            v == v2)
+    )
+);
+
+test_json_bridge_string_round_trip : IO ();
+test_json_bridge_string_round_trip = (
+    _fixtures.to_iter.fold_m((), |v, _u|
+        let s = JsonBridge::value_to_string(v);
+        match JsonBridge::parse_to_value(s) {
+            ok(v2) => _check(
+                "parse_to_value(value_to_string(v)) == Ok(v) for " + v.to_debug_string,
+                v == v2),
+            err(msg) => _check(
+                "parse_to_value(value_to_string(v)) failed for " + v.to_debug_string + ": " + msg,
+                false)
+        }
+    )
+);
+
+test_json_bridge_invalid_json_returns_err : IO ();
+test_json_bridge_invalid_json_returns_err = (
+    _check("parse_to_value(\"{not json\") returns Err",
+        JsonBridge::parse_to_value("{not json").is_err)
+);
+
+test_json_bridge_object_key_order_preserved : IO ();
+test_json_bridge_object_key_order_preserved = (
+    let v = JsonValue::object_v([
+        ("z", JsonValue::number_v(1.0)),
+        ("a", JsonValue::number_v(2.0))
+    ]);
+    let s = JsonBridge::value_to_string(v);
+    // "z" must appear before "a" in the serialized output.
+    let z_idx = s.find("\"z\"", 0);
+    let a_idx = s.find("\"a\"", 0);
+    let ok = if z_idx.is_some && a_idx.is_some {
+        z_idx.as_some < a_idx.as_some
+    } else {
+        false
+    };
+    _check("value_to_string preserves key order ('z' before 'a') in " + s, ok);;
+    // round-trip preserves the same pair order.
+    match JsonBridge::parse_to_value(s) {
+        ok(v2) => _check_eq(
+            "parse_to_value preserves order pair 0 key",
+            v2.as_object.as_some.@(0).@0, "z"),
+        err(msg) => _check("parse failed: " + msg, false)
+    }
+);
+
+// ============================================================
+// AnthropicProvider construction & builder behavior.
+// ============================================================
+
+test_provider_make_defaults : IO ();
+test_provider_make_defaults = (
+    let p = AnthropicProvider::make("sk-ant-test");
+    _check_eq("api_key set from make argument",
+        p.@api_key, "sk-ant-test");;
+    let expected_url = match Url::parse("https://api.anthropic.com") {
+        ok(u) => u,
+        err(_) => undefined("default URL parse")
+    };
+    _check_eq("base_url defaults to api.anthropic.com",
+        p.@base_url.to_string, expected_url.to_string);;
+    _check_eq("api_version defaults to 2023-06-01",
+        p.@api_version, "2023-06-01");;
+    _check_eq("beta_features defaults to empty",
+        p.@beta_features.get_size, 0)
+);
+
+test_provider_with_base_url : IO ();
+test_provider_with_base_url = (
+    let p = AnthropicProvider::make("k").with_base_url("https://proxy.example.com");
+    _check_eq("with_base_url sets base_url",
+        p.@base_url.to_string,
+        Url::parse("https://proxy.example.com").as_ok.to_string);;
+    // Other fields untouched.
+    _check_eq("with_base_url preserves api_key", p.@api_key, "k");;
+    _check_eq("with_base_url preserves api_version",
+        p.@api_version, "2023-06-01");;
+    _check_eq("with_base_url preserves empty beta",
+        p.@beta_features.get_size, 0)
+);
+
+test_provider_with_api_version : IO ();
+test_provider_with_api_version = (
+    let p = AnthropicProvider::make("k").with_api_version("2025-01-01");
+    _check_eq("with_api_version sets api_version",
+        p.@api_version, "2025-01-01");;
+    _check_eq("with_api_version preserves api_key", p.@api_key, "k")
+);
+
+test_provider_with_beta_appends : IO ();
+test_provider_with_beta_appends = (
+    let p = AnthropicProvider::make("k")
+        .with_beta("prompt-caching-2024-07-31")
+        .with_beta("fine-grained-tool-streaming-2025-05-14");
+    _check_eq("with_beta appends to beta_features",
+        p.@beta_features.get_size, 2);;
+    _check_eq("with_beta order pair 0",
+        p.@beta_features.@(0), "prompt-caching-2024-07-31");;
+    _check_eq("with_beta order pair 1",
+        p.@beta_features.@(1), "fine-grained-tool-streaming-2025-05-14")
+);
+
+test_provider_capabilities : IO ();
+test_provider_capabilities = (
+    let p = AnthropicProvider::make("k");
+    let caps = p.capabilities;
+    _check("capabilities.supports_streaming", caps.@supports_streaming);;
+    _check("capabilities.supports_tools", caps.@supports_tools);;
+    _check("capabilities.supports_images", caps.@supports_images);;
+    _check("capabilities.supports_system_prompt", caps.@supports_system_prompt);;
+    _check("capabilities.supports_prompt_caching", caps.@supports_prompt_caching);;
+    _check_eq("capabilities.max_context_tokens",
+        caps.@max_context_tokens, Option::some(200000))
+);
+
+// ============================================================
+// Convert: request encoding.
+// ============================================================
+
+// `value_to_string` then `parse_to_value` round-trips, so we can
+// compare two encoded JSON strings by parsing both back into
+// `JsonValue` and comparing structurally — this avoids brittle
+// byte-by-byte comparisons that depend on Minilib's whitespace
+// preferences.
+_json_eq : String -> String -> Bool;
+_json_eq = |a, b| (
+    let pa = JsonBridge::parse_to_value(a);
+    let pb = JsonBridge::parse_to_value(b);
+    if pa.is_err || pb.is_err { false };
+    pa.as_ok == pb.as_ok
+);
+
+test_request_to_json_plain_user_text : IO ();
+test_request_to_json_plain_user_text = (
+    let conv = Conversation::empty.add_user_text("Hello!");
+    let req = LlmRequest::make("claude-haiku-4-5", conv, 1024);
+    let actual = Convert::request_to_json(req, false);
+    let expected = "{\"model\":\"claude-haiku-4-5\",\"max_tokens\":1024,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello!\"}]}],\"stream\":false}";
+    _check("plain user text request encodes to expected JSON: " + actual,
+        _json_eq(actual, expected))
+);
+
+test_request_to_json_lifts_system_prompt : IO ();
+test_request_to_json_lifts_system_prompt = (
+    let conv = Conversation::empty
+        .with_system("You are helpful.")
+        .add_user_text("hi");
+    let req = LlmRequest::make("claude-haiku-4-5", conv, 16);
+    let actual = Convert::request_to_json(req, false);
+    // System lifted to top level.
+    _check("system field appears at top level",
+        actual.find("\"system\":\"You are helpful.\"", 0).is_some);;
+    // No `role:system` inside messages.
+    _check("no system role in messages",
+        actual.find("\"role\":\"system\"", 0).is_none)
+);
+
+test_request_to_json_tool_message_collapses : IO ();
+test_request_to_json_tool_message_collapses = (
+    let tr_msg = Message {
+        role : Role::tool(),
+        content : [ContentPart::tool_result(ToolResult {
+            tool_use_id : "t1",
+            content : "42",
+            is_error : false
+        })]
+    };
+    let conv = Conversation::empty
+        .add_user_text("q")
+        .add_assistant_message(Message::assistant_text("a"))
+        .add_message(tr_msg);
+    let req = LlmRequest::make("m", conv, 16);
+    let actual = Convert::request_to_json(req, false);
+    let parsed = JsonBridge::parse_to_value(actual).as_ok;
+    let msgs = parsed.get("messages").as_some.as_array.as_some;
+    _check_eq("3 messages preserved", msgs.get_size, 3);;
+    let m2 = msgs.@(2);
+    _check_eq("tool message becomes user role",
+        m2.get("role").as_some.as_string.as_some, "user");;
+    let content = m2.get("content").as_some.as_array.as_some;
+    _check_eq("collapsed tool message has 1 content part",
+        content.get_size, 1);;
+    _check_eq("collapsed part type is tool_result",
+        content.@(0).get("type").as_some.as_string.as_some, "tool_result");;
+    _check_eq("collapsed part tool_use_id",
+        content.@(0).get("tool_use_id").as_some.as_string.as_some, "t1")
+);
+
+test_request_to_json_multiple_tool_results_coalesce : IO ();
+test_request_to_json_multiple_tool_results_coalesce = (
+    let tr_msg = Message {
+        role : Role::tool(),
+        content : [
+            ContentPart::tool_result(ToolResult {
+                tool_use_id : "tu1", content : "a", is_error : false
+            }),
+            ContentPart::tool_result(ToolResult {
+                tool_use_id : "tu2", content : "b", is_error : false
+            })
+        ]
+    };
+    let conv = Conversation::empty.add_message(tr_msg);
+    let req = LlmRequest::make("m", conv, 16);
+    let actual = Convert::request_to_json(req, false);
+    let parsed = JsonBridge::parse_to_value(actual).as_ok;
+    let msgs = parsed.get("messages").as_some.as_array.as_some;
+    _check_eq("exactly one user message synthesized",
+        msgs.get_size, 1);;
+    let m0 = msgs.@(0);
+    _check_eq("synthetic message role is user",
+        m0.get("role").as_some.as_string.as_some, "user");;
+    let content = m0.get("content").as_some.as_array.as_some;
+    _check_eq("two tool_result parts in order: count",
+        content.get_size, 2);;
+    _check_eq("part 0 tool_use_id",
+        content.@(0).get("tool_use_id").as_some.as_string.as_some, "tu1");;
+    _check_eq("part 1 tool_use_id",
+        content.@(1).get("tool_use_id").as_some.as_string.as_some, "tu2")
+);
+
+test_request_to_json_tool_schema_preserved : IO ();
+test_request_to_json_tool_schema_preserved = (
+    let schema = JsonValue::object_v([
+        ("type", JsonValue::string_v("object")),
+        ("properties", JsonValue::object_v([
+            ("city", JsonValue::object_v([
+                ("type", JsonValue::string_v("string"))
+            ]))
+        ]))
+    ]);
+    let tool = Tool::make("get_weather", "Look up weather", schema);
+    let conv = Conversation::empty.add_user_text("q");
+    let req = LlmRequest::make("m", conv, 16).with_tools([tool]);
+    let actual = Convert::request_to_json(req, false);
+    let parsed = JsonBridge::parse_to_value(actual).as_ok;
+    let tools = parsed.get("tools").as_some.as_array.as_some;
+    _check_eq("tools array has one element", tools.get_size, 1);;
+    let t = tools.@(0);
+    _check_eq("tool name", t.get("name").as_some.as_string.as_some, "get_weather");;
+    _check_eq("tool description",
+        t.get("description").as_some.as_string.as_some, "Look up weather");;
+    let preserved_schema = t.get("input_schema").as_some;
+    _check("tool input_schema preserved structurally",
+        preserved_schema == schema)
+);
+
+test_request_to_json_no_tools_means_no_tools_field : IO ();
+test_request_to_json_no_tools_means_no_tools_field = (
+    let req = LlmRequest::make("m", Conversation::empty.add_user_text("q"), 16);
+    let actual = Convert::request_to_json(req, false);
+    _check("encoded JSON has no tools key when tools array is empty",
+        actual.find("\"tools\"", 0).is_none)
+);
+
+test_request_to_json_image_sources : IO ();
+test_request_to_json_image_sources = (
+    let img_b64 = ContentPart::image(ImagePart {
+        source : ImageSource::base64("AAA="),
+        media_type : "image/png"
+    });
+    let img_url = ContentPart::image(ImagePart {
+        source : ImageSource::url("https://example.com/i.png"),
+        media_type : "image/png"
+    });
+    let m = Message { role : Role::user(), content : [img_b64, img_url] };
+    let req = LlmRequest::make("m", Conversation::empty.add_message(m), 16);
+    let actual = Convert::request_to_json(req, false);
+    let parsed = JsonBridge::parse_to_value(actual).as_ok;
+    let parts = parsed.get("messages").as_some.as_array.as_some.@(0)
+        .get("content").as_some.as_array.as_some;
+    let p0 = parts.@(0).get("source").as_some;
+    _check_eq("base64 source type",
+        p0.get("type").as_some.as_string.as_some, "base64");;
+    _check_eq("base64 source media_type",
+        p0.get("media_type").as_some.as_string.as_some, "image/png");;
+    _check_eq("base64 source data",
+        p0.get("data").as_some.as_string.as_some, "AAA=");;
+    let p1 = parts.@(1).get("source").as_some;
+    _check_eq("url source type",
+        p1.get("type").as_some.as_string.as_some, "url");;
+    _check_eq("url source url",
+        p1.get("url").as_some.as_string.as_some, "https://example.com/i.png")
+);
+
+// ============================================================
+// Convert: response decoding.
+// ============================================================
+
+test_parse_response_text_only : IO ();
+test_parse_response_text_only = (
+    let body = "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\","
+        + "\"content\":[{\"type\":\"text\",\"text\":\"Hello!\"}],"
+        + "\"model\":\"claude-haiku-4-5\","
+        + "\"stop_reason\":\"end_turn\","
+        + "\"stop_sequence\":null,"
+        + "\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}";
+    let r = Convert::parse_response(body);
+    let resp = match r {
+        ok(v) => v,
+        err(m) => undefined("parse_response failed: " + m)
+    };
+    _check_eq("text-only model", resp.@model, "claude-haiku-4-5");;
+    _check("text-only stop_reason is end_turn", resp.@stop_reason.is_end_turn);;
+    _check_eq("text-only content length",
+        resp.@content.get_size, 1);;
+    let part = resp.@content.@(0);
+    _check("text-only content part is text", part.is_text);;
+    _check_eq("text-only content text",
+        part.as_text, "Hello!");;
+    _check_eq("text-only usage input", resp.@usage.@input_tokens, 5);;
+    _check_eq("text-only usage output", resp.@usage.@output_tokens, 3);;
+    _check_eq("text-only cache_read defaults to 0",
+        resp.@usage.@cache_read_input_tokens, 0);;
+    _check_eq("text-only cache_creation defaults to 0",
+        resp.@usage.@cache_creation_input_tokens, 0)
+);
+
+test_parse_response_tool_use_preserves_jsonvalue : IO ();
+test_parse_response_tool_use_preserves_jsonvalue = (
+    let body = "{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\","
+        + "\"content\":[{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"get_weather\","
+        + "\"input\":{\"city\":\"Tokyo\",\"units\":\"c\"}}],"
+        + "\"model\":\"claude-haiku-4-5\","
+        + "\"stop_reason\":\"tool_use\","
+        + "\"stop_sequence\":null,"
+        + "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}";
+    let resp = Convert::parse_response(body).as_ok;
+    _check("stop_reason is tool_use", resp.@stop_reason.is_tool_use);;
+    let part = resp.@content.@(0);
+    _check("part is tool_use", part.is_tool_use);;
+    let tu = part.as_tool_use;
+    _check_eq("tool_use id", tu.@id, "tu1");;
+    _check_eq("tool_use name", tu.@name, "get_weather");;
+    _check("tool_use input is object_v", tu.@input.is_object_v);;
+    _check_eq("tool_use input city",
+        tu.@input.get("city").as_some.as_string, Option::some("Tokyo"));;
+    _check_eq("tool_use input units",
+        tu.@input.get("units").as_some.as_string, Option::some("c"))
+);
+
+test_parse_response_empty_tool_use_input : IO ();
+test_parse_response_empty_tool_use_input = (
+    let body = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"x\","
+        + "\"input\":{}}],"
+        + "\"model\":\"m\",\"stop_reason\":\"tool_use\",\"stop_sequence\":null,"
+        + "\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}";
+    let resp = Convert::parse_response(body).as_ok;
+    let tu = resp.@content.@(0).as_tool_use;
+    _check("empty input still object_v", tu.@input.is_object_v);;
+    _check_eq("empty object has zero pairs",
+        tu.@input.as_object.as_some.get_size, 0)
+);
+
+test_parse_response_cache_counters : IO ();
+test_parse_response_cache_counters = (
+    let body = "{\"content\":[],\"model\":\"m\",\"stop_reason\":\"end_turn\","
+        + "\"stop_sequence\":null,"
+        + "\"usage\":{\"input_tokens\":1,\"output_tokens\":2,"
+        + "\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":11}}";
+    let resp = Convert::parse_response(body).as_ok;
+    _check_eq("cache_read populated",
+        resp.@usage.@cache_read_input_tokens, 7);;
+    _check_eq("cache_creation populated",
+        resp.@usage.@cache_creation_input_tokens, 11)
+);
+
+test_parse_response_stop_reason_variants : IO ();
+test_parse_response_stop_reason_variants = (
+    let mk = |reason| (
+        "{\"content\":[],\"model\":\"m\",\"stop_reason\":\"" + reason
+        + "\",\"stop_sequence\":null,"
+        + "\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}"
+    );
+    let r1 = Convert::parse_response(mk("end_turn")).as_ok;
+    _check("end_turn", r1.@stop_reason.is_end_turn);;
+    let r2 = Convert::parse_response(mk("max_tokens")).as_ok;
+    _check("max_tokens", r2.@stop_reason.is_max_tokens);;
+    let r3 = Convert::parse_response(mk("stop_sequence")).as_ok;
+    _check("stop_sequence", r3.@stop_reason.is_stop_sequence);;
+    let r4 = Convert::parse_response(mk("tool_use")).as_ok;
+    _check("tool_use", r4.@stop_reason.is_tool_use);;
+    let r5 = Convert::parse_response(mk("frobnicated")).as_ok;
+    _check("unknown stop reason becomes other", r5.@stop_reason.is_other);;
+    _check_eq("unknown stop reason payload",
+        r5.@stop_reason.as_other, "frobnicated")
+);
+
+test_parse_response_unknown_content_type : IO ();
+test_parse_response_unknown_content_type = (
+    let body = "{\"content\":[{\"type\":\"signature_delta\",\"signature\":\"x\"}],"
+        + "\"model\":\"m\",\"stop_reason\":\"end_turn\","
+        + "\"stop_sequence\":null,"
+        + "\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}";
+    _check("unknown content type returns Err",
+        Convert::parse_response(body).is_err)
+);
+
+// ============================================================
+// Convert: error mapping.
+// ============================================================
+
+test_parse_error_rate_limit_with_retry_after : IO ();
+test_parse_error_rate_limit_with_retry_after = (
+    let body = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\","
+        + "\"message\":\"slow down\"}}";
+    let e = Convert::parse_error(429, body, Option::some("3"));
+    _check("rate_limit error variant", e.is_rate_limited);;
+    let info = e.as_rate_limited;
+    _check_eq("retry_after_ms = 3000",
+        info.@retry_after_ms, Option::some(3000));;
+    _check_eq("rate_limit message", info.@message, "slow down")
+);
+
+test_parse_error_invalid_api_key : IO ();
+test_parse_error_invalid_api_key = (
+    let body = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\","
+        + "\"message\":\"invalid x-api-key\"}}";
+    let e = Convert::parse_error(401, body, Option::none());
+    _check("auth error variant", e.is_authentication);;
+    _check_eq("auth error message",
+        e.as_authentication, "invalid x-api-key")
+);
+
+test_parse_error_unparseable_5xx : IO ();
+test_parse_error_unparseable_5xx = (
+    let body = "<html><body>upstream proxy error</body></html>";
+    let e = Convert::parse_error(502, body, Option::none());
+    _check("server_error variant", e.is_server_error);;
+    _check("server_error mentions HTTP status",
+        e.as_server_error.find("502", 0).is_some)
+);
+
+test_parse_error_context_length_exceeded : IO ();
+test_parse_error_context_length_exceeded = (
+    let body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\","
+        + "\"message\":\"prompt is too long: context_length_exceeded\"}}";
+    let e = Convert::parse_error(400, body, Option::none());
+    _check("context_length_exceeded variant", e.is_context_length_exceeded)
+);
+
+// ============================================================
+// Stream parser tests.
+// ============================================================
+
+_pe : String -> String -> Stream::Accumulator -> (Option StreamEvent, Stream::Accumulator);
+_pe = |name, data, acc| (
+    match Stream::parse_event(name, data, acc) {
+        ok(t) => t,
+        err(m) => undefined("parse_event err: " + m)
+    }
+);
+
+test_stream_text_delta : IO ();
+test_stream_text_delta = (
+    let (ev, _acc) = _pe("content_block_delta",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}",
+        Accumulator::empty);
+    let e = ev.as_some;
+    _check("text_delta variant", e.is_text_delta);;
+    _check_eq("text_delta payload", e.as_text_delta, "Hel")
+);
+
+test_stream_tool_use_block_start : IO ();
+test_stream_tool_use_block_start = (
+    let (ev, _acc) = _pe("content_block_start",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"get_weather\",\"input\":{}}}",
+        Accumulator::empty);
+    let e = ev.as_some;
+    _check("content_block_start variant", e.is_content_block_start);;
+    let cb = e.as_content_block_start;
+    _check("inner is tool_use_block", cb.is_tool_use_block);;
+    let tub = cb.as_tool_use_block;
+    _check_eq("tool_use_block id", tub.@id, "tu_1");;
+    _check_eq("tool_use_block name", tub.@name, "get_weather")
+);
+
+test_stream_input_json_delta : IO ();
+test_stream_input_json_delta = (
+    let (ev, _acc) = _pe("content_block_delta",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"ci\"}}",
+        Accumulator::empty);
+    let e = ev.as_some;
+    _check("tool_use_input_delta variant", e.is_tool_use_input_delta);;
+    _check_eq("partial_json fragment", e.as_tool_use_input_delta, "{\"ci")
+);
+
+test_stream_message_delta_then_stop : IO ();
+test_stream_message_delta_then_stop = (
+    let (ev1, acc1) = _pe("message_delta",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":7}}",
+        Accumulator::empty);
+    _check("message_delta yields no event", ev1.is_none);;
+    _check("acc stop_reason updated to end_turn",
+        acc1.@stop_reason.is_end_turn);;
+    _check_eq("acc usage.output_tokens", acc1.@usage.@output_tokens, 7);;
+    let (ev2, _acc2) = _pe("message_stop",
+        "{\"type\":\"message_stop\"}", acc1);
+    let e = ev2.as_some;
+    _check("message_stop variant", e.is_message_stop);;
+    let mse = e.as_message_stop;
+    _check("stop_reason carried into message_stop",
+        mse.@stop_reason.is_end_turn);;
+    _check_eq("usage carried into message_stop",
+        mse.@usage.@output_tokens, 7)
+);
+
+test_stream_message_stop_without_delta : IO ();
+test_stream_message_stop_without_delta = (
+    let (ev, _acc) = _pe("message_stop",
+        "{\"type\":\"message_stop\"}", Accumulator::empty);
+    let e = ev.as_some;
+    _check("message_stop variant", e.is_message_stop);;
+    let mse = e.as_message_stop;
+    // Default: stop_reason is `other("")`, usage is zero.
+    _check("default stop_reason is other", mse.@stop_reason.is_other);;
+    _check_eq("default usage zero",
+        mse.@usage.@output_tokens, 0);;
+    _check("default stop_sequence none",
+        mse.@stop_sequence.is_none)
+);
+
+test_stream_unknown_event_yields_ping : IO ();
+test_stream_unknown_event_yields_ping = (
+    let (ev, _acc) = _pe("frobnicated_event", "{}", Accumulator::empty);
+    let e = ev.as_some;
+    _check("unknown event yields ping", e.is_ping)
+);
+
+test_stream_partial_json_fragments_verbatim : IO ();
+test_stream_partial_json_fragments_verbatim = (
+    let frag1 = "{\"ci";
+    let frag2 = "ty\":\"Tok";
+    let frag3 = "yo\"}";
+    let data1 = "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"ci\"}}";
+    let data2 = "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"ty\\\":\\\"Tok\"}}";
+    let data3 = "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"yo\\\"}\"}}";
+    let acc = Accumulator::empty;
+    let (e1, acc) = _pe("content_block_delta", data1, acc);
+    let (e2, acc) = _pe("content_block_delta", data2, acc);
+    let (e3, _acc) = _pe("content_block_delta", data3, acc);
+    _check_eq("frag1 verbatim", e1.as_some.as_tool_use_input_delta, frag1);;
+    _check_eq("frag2 verbatim", e2.as_some.as_tool_use_input_delta, frag2);;
+    _check_eq("frag3 verbatim", e3.as_some.as_tool_use_input_delta, frag3)
+);
+
+// ============================================================
+// 12.4 round-trip: customizations land in URL + headers.
+// ============================================================
+
+test_provider_overrides_round_trip : IO ();
+test_provider_overrides_round_trip = (
+    let p = AnthropicProvider::make("k123")
+        .with_base_url("https://proxy.example.com:9443/anthropic")
+        .with_api_version("2099-01-01")
+        .with_beta("prompt-caching-2024-07-31")
+        .with_beta("fine-grained-tool-streaming-2025-05-14");
+    // 1. URL: scheme/host/port preserved; path replaced with /v1/messages.
+    let url = AnthropicProvider::messages_url(p);
+    _check_eq("messages_url scheme", url.@scheme, "https");;
+    _check_eq("messages_url path", url.@path, "/v1/messages");;
+    let url_str = url.to_string;
+    _check("messages_url serializes to https://proxy.example.com:9443/v1/messages: " + url_str,
+        url_str == "https://proxy.example.com:9443/v1/messages");;
+    // 2. Headers: x-api-key / anthropic-version / content-type / anthropic-beta.
+    let headers = AnthropicProvider::build_headers(p);
+    _check_eq("x-api-key", headers.get("x-api-key"), Option::some("k123"));;
+    _check_eq("anthropic-version",
+        headers.get("anthropic-version"), Option::some("2099-01-01"));;
+    _check_eq("content-type",
+        headers.get("content-type"), Option::some("application/json"));;
+    _check_eq("anthropic-beta CSV in caller-specified order",
+        headers.get("anthropic-beta"),
+        Option::some("prompt-caching-2024-07-31,fine-grained-tool-streaming-2025-05-14"))
+);
+
+test_provider_no_beta_no_header : IO ();
+test_provider_no_beta_no_header = (
+    let p = AnthropicProvider::make("k");
+    let headers = AnthropicProvider::build_headers(p);
+    _check("anthropic-beta absent when no betas configured",
+        headers.get("anthropic-beta").is_none)
+);
+
+// ============================================================
+// Live tests: gated behind env vars.
+// ============================================================
+
+// Fix's stdlib has no `getenv` binding; drop to libc directly. Same
+// idiom as `httpc-fix`'s `_live_tests_enabled`.
+_getenv : String -> IO (Option String);
+_getenv = |name| (
+    let bs = name.get_bytes;
+    let ptr = *bs.borrow_boxed_io(|np|
+        FFI_CALL_IO[Ptr getenv(Ptr), np]
+    );
+    if ptr == nullptr {
+        pure $ Option::none()
+    };
+    let s = *String::unsafe_from_c_str_ptr_io(ptr);
+    pure $ Option::some(s)
+);
+
+_live_tests_enabled : IO Bool;
+_live_tests_enabled = (
+    let v = *_getenv("LLM_ANTHROPIC_FIX_LIVE_TESTS");
+    pure $ v == Option::some("1")
+);
+
+_gated : String -> IO () -> IO ();
+_gated = |label, body| (
+    let on = *_live_tests_enabled;
+    if on {
+        body
+    } else {
+        println("SKIP " + label)
+    }
+);
+
+// Build a request that the live test API call uses. Tight
+// `max_tokens = 20` keeps the per-test bill negligible.
+_live_simple_request : LlmRequest;
+_live_simple_request = (
+    let conv = Conversation::empty.add_user_text("say hi");
+    LlmRequest::make("claude-haiku-4-5", conv, 20)
+);
+
+_extract_text : LlmResponse -> String;
+_extract_text = |resp| (
+    resp.@content.to_iter.fold("", |part, acc|
+        match part {
+            text(s) => acc + s,
+            _ => acc
+        }
+    )
+);
+
+_to_lower : String -> String;
+_to_lower = |s| (
+    s.get_bytes.pop_back.to_iter.map(|b|
+        if b >= 0x41_U8 && b <= 0x5A_U8 { b + 0x20_U8 } else { b }
+    ).to_array._make_string
+);
+
+_make_string : Array U8 -> String;
+_make_string = |bs| (
+    let r : Result ErrMsg String = FromBytes::from_bytes(bs.push_back(0_U8));
+    match r {
+        ok(s) => s,
+        err(_) => ""
+    }
+);
+
+test_live_send_haiku_say_hi : IO ();
+test_live_send_haiku_say_hi = _gated("live send: claude-haiku-4-5 'say hi'", do {
+    let key_o = *_getenv("ANTHROPIC_API_KEY");
+    if key_o.is_none {
+        println("SKIP live send: ANTHROPIC_API_KEY not set")
+    };
+    let key = key_o.as_some;
+    let p = AnthropicProvider::make(key);
+    let r = *send(_live_simple_request, p).to_result;
+    match r {
+        err(msg) => _check("live send returned " + msg, false),
+        ok((resp, _p2)) => (
+            _check("stop_reason != tool_use",
+                !resp.@stop_reason.is_tool_use);;
+            let text = _extract_text(resp);
+            let lower = _to_lower(text);
+            let ok = lower.find("hi", 0).is_some
+                  || lower.find("hello", 0).is_some;
+            _check("response text contains 'hi' or 'hello': '" + text + "'", ok)
+        )
+    }
+});
+
+test_live_send_keep_alive_smoke : IO ();
+test_live_send_keep_alive_smoke = _gated("live send: keep-alive smoke", do {
+    let key_o = *_getenv("ANTHROPIC_API_KEY");
+    if key_o.is_none {
+        println("SKIP live send keep-alive: ANTHROPIC_API_KEY not set")
+    };
+    let key = key_o.as_some;
+    let p = AnthropicProvider::make(key);
+    let r1 = *send(_live_simple_request, p).to_result;
+    match r1 {
+        err(msg) => _check("first call failed: " + msg, false),
+        ok((_resp1, p2)) => (
+            let r2 = *send(_live_simple_request, p2).to_result;
+            match r2 {
+                err(msg) => _check("second call failed: " + msg, false),
+                ok((_resp2, _p3)) =>
+                    _check("two consecutive sends succeed", true)
+            }
+        )
+    }
+});
+
+test_live_send_invalid_api_key : IO ();
+test_live_send_invalid_api_key = _gated("live send: invalid API key → authentication", do {
+    let p = AnthropicProvider::make("sk-ant-not-a-real-key-xxxxxxxxxxxxxxxxxxxxxxxx");
+    let r = *send(_live_simple_request, p).to_result;
+    match r {
+        ok(_) => _check("invalid key unexpectedly succeeded", false),
+        err(msg) =>
+            _check("invalid key error mentions authentication: " + msg,
+                msg.find("authentication", 0).is_some)
+    }
+});
+
+// Collect every event from the streaming iterator into an array,
+// surfacing the first per-event `IOFail` as an `Err`.
+_collect_stream : DynIterator (IOFail StreamEvent) -> IO (Result ErrMsg (Array StreamEvent));
+_collect_stream = |iter| (
+    iter.fold_m(Result::ok([]), |ev_fail, acc_r|
+        match acc_r {
+            err(m) => pure $ Result::err(m),
+            ok(acc) => (
+                let r = *ev_fail.to_result;
+                match r {
+                    err(m) => pure $ Result::err(m),
+                    ok(ev) => pure $ Result::ok(acc.push_back(ev))
+                }
+            )
+        }
+    )
+);
+
+test_live_stream_haiku : IO ();
+test_live_stream_haiku = _gated("live stream: claude-haiku-4-5 'say hi'", do {
+    let key_o = *_getenv("ANTHROPIC_API_KEY");
+    if key_o.is_none {
+        println("SKIP live stream: ANTHROPIC_API_KEY not set")
+    };
+    let key = key_o.as_some;
+    let p = AnthropicProvider::make(key);
+    let r = *stream_send(_live_simple_request, p).to_result;
+    match r {
+        err(msg) => _check("live stream_send returned " + msg, false),
+        ok((iter, _p2)) => (
+            let collect_r = *_collect_stream(iter);
+            match collect_r {
+                err(msg) => _check("collect failed: " + msg, false),
+                ok(events) => (
+                    _check("at least one text_delta event",
+                        events.to_iter.filter(|e| e.is_text_delta).take(1).to_array.get_size > 0);;
+                    let stops = events.to_iter.filter(|e| e.is_message_stop).to_array;
+                    _check_eq("exactly one message_stop event",
+                        stops.get_size, 1);;
+                    let stop = stops.@(0).as_message_stop;
+                    _check("message_stop usage has output_tokens > 0",
+                        stop.@usage.@output_tokens > 0);;
+                    // First non-ping event should be message_start.
+                    let firsts = events.to_iter.filter(|e| !e.is_ping).take(1).to_array;
+                    _check("first non-ping event is message_start",
+                        firsts.get_size > 0 && firsts.@(0).is_message_start)
+                )
+            }
+        )
+    }
+});
+
+test_live_stream_tool_use : IO ();
+test_live_stream_tool_use = _gated("live stream: tool_use turn", do {
+    let key_o = *_getenv("ANTHROPIC_API_KEY");
+    if key_o.is_none {
+        println("SKIP live stream tool_use: ANTHROPIC_API_KEY not set")
+    };
+    let key = key_o.as_some;
+    let p = AnthropicProvider::make(key);
+    let schema = JsonValue::object_v([
+        ("type", JsonValue::string_v("object")),
+        ("properties", JsonValue::object_v([
+            ("city", JsonValue::object_v([
+                ("type", JsonValue::string_v("string"))
+            ]))
+        ])),
+        ("required", JsonValue::array_v([JsonValue::string_v("city")]))
+    ]);
+    let tool = Tool::make("get_weather", "Get weather for a city.", schema);
+    let conv = Conversation::empty
+        .add_user_text("What's the weather in Tokyo? Use the tool.");
+    let req = LlmRequest::make("claude-haiku-4-5", conv, 60).with_tools([tool]);
+    let r = *stream_send(req, p).to_result;
+    match r {
+        err(msg) => _check("live tool stream_send returned " + msg, false),
+        ok((iter, _p2)) => (
+            let collect_r = *_collect_stream(iter);
+            match collect_r {
+                err(msg) => _check("collect failed: " + msg, false),
+                ok(events) => (
+                    let tool_starts = events.to_iter.filter(|e|
+                        if !e.is_content_block_start { false };
+                        e.as_content_block_start.is_tool_use_block
+                    ).to_array;
+                    _check("at least one tool_use_block content_block_start",
+                        tool_starts.get_size >= 1);;
+                    let frags = events.to_iter.filter(|e|
+                        e.is_tool_use_input_delta
+                    ).to_array;
+                    _check("at least one input_json_delta fragment",
+                        frags.get_size >= 1)
+                )
+            }
+        )
+    }
+});
+
+// ============================================================
+// Test entry point.
+// ============================================================
+
+test : IO ();
+test = (
+    test_json_bridge_to_from_minilib_round_trip;;
+    test_json_bridge_string_round_trip;;
+    test_json_bridge_invalid_json_returns_err;;
+    test_json_bridge_object_key_order_preserved;;
+    test_provider_make_defaults;;
+    test_provider_with_base_url;;
+    test_provider_with_api_version;;
+    test_provider_with_beta_appends;;
+    test_provider_capabilities;;
+    test_request_to_json_plain_user_text;;
+    test_request_to_json_lifts_system_prompt;;
+    test_request_to_json_tool_message_collapses;;
+    test_request_to_json_multiple_tool_results_coalesce;;
+    test_request_to_json_tool_schema_preserved;;
+    test_request_to_json_no_tools_means_no_tools_field;;
+    test_request_to_json_image_sources;;
+    test_parse_response_text_only;;
+    test_parse_response_tool_use_preserves_jsonvalue;;
+    test_parse_response_empty_tool_use_input;;
+    test_parse_response_cache_counters;;
+    test_parse_response_stop_reason_variants;;
+    test_parse_response_unknown_content_type;;
+    test_parse_error_rate_limit_with_retry_after;;
+    test_parse_error_invalid_api_key;;
+    test_parse_error_unparseable_5xx;;
+    test_parse_error_context_length_exceeded;;
+    test_stream_text_delta;;
+    test_stream_tool_use_block_start;;
+    test_stream_input_json_delta;;
+    test_stream_message_delta_then_stop;;
+    test_stream_message_stop_without_delta;;
+    test_stream_unknown_event_yields_ping;;
+    test_stream_partial_json_fragments_verbatim;;
+    test_provider_overrides_round_trip;;
+    test_provider_no_beta_no_header;;
+    test_live_send_haiku_say_hi;;
+    test_live_send_keep_alive_smoke;;
+    test_live_send_invalid_api_key;;
+    test_live_stream_haiku;;
+    test_live_stream_tool_use;;
+    println("Done.")
+);

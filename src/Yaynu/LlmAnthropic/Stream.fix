@@ -1,0 +1,195 @@
+// Pure parser from one Anthropic SSE event (event name + data JSON
+// string) to an `llm-fix StreamEvent`, plus a small accumulator
+// for the `message_delta` state that needs to surface in the
+// subsequent `message_stop`.
+module Yaynu.LlmAnthropic.Stream;
+
+import Yaynu.Llm.Json;
+import Yaynu.Llm.Response;
+import Yaynu.Llm.Stream;
+
+import Yaynu.LlmAnthropic.JsonBridge;
+
+import Minilib.Encoding.Json.JsonDecoder;
+
+// Per-stream accumulator for the metadata Anthropic delivers on
+// `message_delta` events. The values get drained into the
+// `MessageStopEvent` we yield for the next `message_stop`.
+type Accumulator = struct {
+    stop_reason : StopReason,
+    stop_sequence : Option String,
+    usage : Usage
+};
+
+namespace Accumulator {
+    // Empty accumulator: no stop reason / sequence / usage yet.
+    empty : Accumulator;
+    empty = Accumulator {
+        stop_reason : StopReason::other(""),
+        stop_sequence : Option::none(),
+        usage : Usage {
+            input_tokens : 0,
+            output_tokens : 0,
+            cache_read_input_tokens : 0,
+            cache_creation_input_tokens : 0
+        }
+    };
+}
+
+// Parse one SSE event into an optional `StreamEvent` + the new
+// accumulator state. Returns `(None, acc')` for `message_delta`
+// (the only event we silently consume); everything else returns
+// `(Some ev, acc')`. Unknown event names degrade to a benign
+// `ping` rather than an error so a future Anthropic addition
+// cannot break the iterator (per the spec's "Unknown event names
+// MUST NOT break the stream" requirement).
+parse_event : String -> String -> Accumulator -> Result ErrMsg (Option StreamEvent, Accumulator);
+parse_event = |event_name, data_json, acc| (
+    let parsed = JsonDecoder::decode(data_json);
+    let v = match parsed {
+        ok(j) => JsonBridge::from_minilib(j),
+        // Treat non-JSON data as an empty object for robustness;
+        // event-name dispatch can still produce a meaningful event
+        // (e.g. `ping` for a bare `ping` event whose data is
+        // empty).
+        err(_) => JsonValue::object_v([])
+    };
+    if event_name == "message_start" {
+        let model = _get_string(v, "message", "model");
+        let id = _get_string(v, "message", "id");
+        ok $ (Option::some(StreamEvent::message_start(MessageStartEvent {
+            id : id,
+            model : model
+        })), acc)
+    };
+    if event_name == "content_block_start" {
+        let cb = v.get("content_block").as_some_or(JsonValue::object_v([]));
+        let ty = cb.get("type").map_or("",
+            |t| t.as_string.as_some_or(""));
+        let block_event = if ty == "tool_use" {
+            ContentBlockStartEvent::tool_use_block(ToolUseBlockStart {
+                id : cb.get("id").map_or("", |t| t.as_string.as_some_or("")),
+                name : cb.get("name").map_or("", |t| t.as_string.as_some_or(""))
+            })
+        } else {
+            // Includes `"text"` and unknown block types — text deltas
+            // follow regardless, so a text-block default is the safest
+            // shape for an unknown block kind.
+            ContentBlockStartEvent::text_block()
+        };
+        ok $ (Option::some(StreamEvent::content_block_start(block_event)), acc)
+    };
+    if event_name == "content_block_delta" {
+        let delta = v.get("delta").as_some_or(JsonValue::object_v([]));
+        let dty = delta.get("type").map_or("",
+            |t| t.as_string.as_some_or(""));
+        if dty == "text_delta" {
+            let text = delta.get("text").map_or("",
+                |t| t.as_string.as_some_or(""));
+            ok $ (Option::some(StreamEvent::text_delta(text)), acc)
+        };
+        if dty == "input_json_delta" {
+            let frag = delta.get("partial_json").map_or("",
+                |t| t.as_string.as_some_or(""));
+            ok $ (Option::some(StreamEvent::tool_use_input_delta(frag)), acc)
+        };
+        // Unknown delta type — surface as a `ping`. Anthropic adds
+        // delta types over time (`thinking_delta` etc.); we don't
+        // want one of those to crash the stream.
+        ok $ (Option::some(StreamEvent::ping(())), acc)
+    };
+    if event_name == "content_block_stop" {
+        ok $ (Option::some(StreamEvent::content_block_stop(())), acc)
+    };
+    if event_name == "message_delta" {
+        let acc1 = _accumulate_delta(v, acc);
+        ok $ (Option::none(), acc1)
+    };
+    if event_name == "message_stop" {
+        let stop_event = MessageStopEvent {
+            stop_reason : acc.@stop_reason,
+            stop_sequence : acc.@stop_sequence,
+            usage : acc.@usage
+        };
+        ok $ (Option::some(StreamEvent::message_stop(stop_event)), Accumulator::empty)
+    };
+    if event_name == "ping" {
+        ok $ (Option::some(StreamEvent::ping(())), acc)
+    };
+    if event_name == "error" {
+        let msg = match v.get("error") {
+            none() => "",
+            some(ev) => ev.get("message").map_or("",
+                |t| t.as_string.as_some_or(""))
+        };
+        ok $ (Option::some(StreamEvent::error(msg)), acc)
+    };
+    // Unknown event name → benign `ping`, accumulator untouched.
+    ok $ (Option::some(StreamEvent::ping(())), acc)
+);
+
+// Helper: `v.get(parent).as_object`-then-`get(key)` chain that
+// returns "" on any miss. Used for the deeper paths in
+// `message_start` (`message.model`, `message.id`).
+_get_string : JsonValue -> String -> String -> String;
+_get_string = |v, parent, key| (
+    let p = v.get(parent).as_some_or(JsonValue::object_v([]));
+    p.get(key).map_or("", |t| t.as_string.as_some_or(""))
+);
+
+// Merge a `message_delta` event's payload into the accumulator.
+// Later non-null/non-zero values win; non-present fields leave the
+// accumulator untouched.
+_accumulate_delta : JsonValue -> Accumulator -> Accumulator;
+_accumulate_delta = |v, acc| (
+    let delta = v.get("delta").as_some_or(JsonValue::object_v([]));
+    let acc = (
+        let sr = match delta.get("stop_reason") {
+            none() => acc.@stop_reason,
+            some(jv) => match jv {
+                string_v(s) => (
+                    if s == "end_turn" { StopReason::end_turn() };
+                    if s == "max_tokens" { StopReason::max_tokens() };
+                    if s == "stop_sequence" { StopReason::stop_sequence() };
+                    if s == "tool_use" { StopReason::tool_use() };
+                    StopReason::other(s)
+                ),
+                _ => acc.@stop_reason
+            }
+        };
+        acc.set_stop_reason(sr)
+    );
+    let acc = (
+        let ss = match delta.get("stop_sequence") {
+            none() => acc.@stop_sequence,
+            some(jv) => match jv {
+                string_v(s) => Option::some(s),
+                _ => acc.@stop_sequence
+            }
+        };
+        acc.set_stop_sequence(ss)
+    );
+    // Usage is at the top level of the message_delta event, not
+    // under `delta`.
+    let usage = match v.get("usage") {
+        none() => acc.@usage,
+        some(jv) => _merge_usage(jv, acc.@usage)
+    };
+    acc.set_usage(usage)
+);
+
+_merge_usage : JsonValue -> Usage -> Usage;
+_merge_usage = |jv, u| (
+    let pick = |key, cur| match jv.get(key) {
+        none() => cur,
+        some(v) => v.as_int.as_some_or(cur)
+    };
+    Usage {
+        input_tokens : pick("input_tokens", u.@input_tokens),
+        output_tokens : pick("output_tokens", u.@output_tokens),
+        cache_read_input_tokens : pick("cache_read_input_tokens",
+            u.@cache_read_input_tokens),
+        cache_creation_input_tokens : pick("cache_creation_input_tokens",
+            u.@cache_creation_input_tokens)
+    }
+);

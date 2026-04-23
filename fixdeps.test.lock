@@ -1,0 +1,145 @@
+proj_file_hash = "e989250705f5e6f6363ee996059d41fe"
+
+[[dependencies]]
+name = "bytes"
+version = "0.1.1"
+path = ".fixlang/deps/bytes_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/bytes-fix.git"
+rev = "3d87e3a9d36a44aa1bd86ca61b5cf7f025e2261e"
+
+[[dependencies]]
+name = "character"
+version = "1.0.1"
+path = ".fixlang/deps/character_1.0.1"
+
+[dependencies.git]
+repo = "https://github.com/tttmmmyyyy/fixlang-character.git"
+rev = "fd75a6634ec0c919f2d1703112d25da9a3c2346e"
+
+[[dependencies]]
+name = "hash"
+version = "1.1.1"
+path = ".fixlang/deps/hash_1.1.1"
+
+[dependencies.git]
+repo = "https://github.com/tttmmmyyyy/fixlang-hash.git"
+rev = "145a20913eb9c280edd616d5b9977d33303343c1"
+
+[[dependencies]]
+name = "hashmap"
+version = "1.2.0"
+path = ".fixlang/deps/hashmap_1.2.0"
+
+[dependencies.git]
+repo = "https://github.com/tttmmmyyyy/fixlang-hashmap.git"
+rev = "a7cb58fef24d0cf11ba305faf4f764dca72ecc45"
+
+[[dependencies]]
+name = "httpc"
+version = "0.2.0"
+path = ".fixlang/deps/httpc_0.2.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/httpc-fix.git"
+rev = "be7de98290caa31c7987819321ac86d0ee532604"
+
+[[dependencies]]
+name = "io"
+version = "0.1.1"
+path = ".fixlang/deps/io_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/io-fix.git"
+rev = "d58f6dc8fcc823cc3cc733433067eff5b8d10321"
+
+[[dependencies]]
+name = "llm"
+version = "0.1.0"
+path = ".fixlang/deps/llm_0.1.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/llm-fix.git"
+rev = "d2e6bb4a55b81d68937bb00ce62a545faf76a8e1"
+
+[[dependencies]]
+name = "minilib-collection"
+version = "0.8.0"
+path = ".fixlang/deps/minilib-collection_0.8.0"
+
+[dependencies.git]
+repo = "https://github.com/pt9999/fixlang-minilib-collection.git"
+rev = "fd9fc42c1508b95198b8fd6b866f544f7086e332"
+
+[[dependencies]]
+name = "minilib-common"
+version = "0.13.0"
+path = ".fixlang/deps/minilib-common_0.13.0"
+
+[dependencies.git]
+repo = "https://github.com/pt9999/fixlang-minilib-common.git"
+rev = "d8af3860a44a3ab19ddf6a39c809b959821cbe98"
+
+[[dependencies]]
+name = "minilib-json"
+version = "0.6.3"
+path = ".fixlang/deps/minilib-json_0.6.3"
+
+[dependencies.git]
+repo = "https://github.com/pt9999/fixlang-minilib-json.git"
+rev = "f2800269896156b84e5df150f8b62ee997452214"
+
+[[dependencies]]
+name = "minilib-text"
+version = "0.9.2"
+path = ".fixlang/deps/minilib-text_0.9.2"
+
+[dependencies.git]
+repo = "https://github.com/pt9999/fixlang-minilib-text.git"
+rev = "7ef1a3e96e95edc5a99afd5be3c86d820a52b63b"
+
+[[dependencies]]
+name = "openssl"
+version = "0.1.1"
+path = ".fixlang/deps/openssl_0.1.1"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/openssl-fix.git"
+rev = "c0452e855cab90ae64a894734fb07846982dbb42"
+
+[[dependencies]]
+name = "ssec"
+version = "0.1.0"
+path = ".fixlang/deps/ssec_0.1.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/ssec-fix.git"
+rev = "18fc586d495dc46c6bba0f07a9c326aefa4799a6"
+
+[[dependencies]]
+name = "tcp"
+version = "0.1.0"
+path = ".fixlang/deps/tcp_0.1.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/tcp-fix.git"
+rev = "f1d8741127d1fa5a0f7d56fe40439bd004509270"
+
+[[dependencies]]
+name = "time"
+version = "1.0.2"
+path = ".fixlang/deps/time_1.0.2"
+
+[dependencies.git]
+repo = "https://github.com/tttmmmyyyy/fixlang-time.git"
+rev = "7af8a5c115e7437f94dcb4353807c03d816856f6"
+
+[[dependencies]]
+name = "url"
+version = "0.1.0"
+path = ".fixlang/deps/url_0.1.0"
+
+[dependencies.git]
+repo = "https://github.com/sakujiro-inagaki/url-fix.git"
+rev = "569243b448e99291e585b0ebd71c8a380ede11c9"
