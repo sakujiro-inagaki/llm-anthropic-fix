@@ -1,4 +1,4 @@
-proj_file_hash = "e989250705f5e6f6363ee996059d41fe"
+proj_file_hash = "4b4195f00d815c1848ff5b0323b4009e"
 
 [[dependencies]]
 name = "bytes"
@@ -20,21 +20,21 @@ rev = "fd75a6634ec0c919f2d1703112d25da9a3c2346e"
 
 [[dependencies]]
 name = "hash"
-version = "1.1.1"
-path = ".fixlang/deps/hash_1.1.1"
+version = "1.1.2"
+path = ".fixlang/deps/hash_1.1.2"
 
 [dependencies.git]
 repo = "https://github.com/tttmmmyyyy/fixlang-hash.git"
-rev = "145a20913eb9c280edd616d5b9977d33303343c1"
+rev = "dbf95379b6ee7b26ec4858116f24c0251467cb83"
 
 [[dependencies]]
 name = "hashmap"
-version = "1.2.0"
-path = ".fixlang/deps/hashmap_1.2.0"
+version = "2.0.1"
+path = ".fixlang/deps/hashmap_2.0.1"
 
 [dependencies.git]
 repo = "https://github.com/tttmmmyyyy/fixlang-hashmap.git"
-rev = "a7cb58fef24d0cf11ba305faf4f764dca72ecc45"
+rev = "103595c593e92849be0b23df5cfee254da274a3e"
 
 [[dependencies]]
 name = "httpc"
@@ -65,39 +65,39 @@ rev = "d2e6bb4a55b81d68937bb00ce62a545faf76a8e1"
 
 [[dependencies]]
 name = "minilib-collection"
-version = "0.8.0"
-path = ".fixlang/deps/minilib-collection_0.8.0"
+version = "0.8.2"
+path = ".fixlang/deps/minilib-collection_0.8.2"
 
 [dependencies.git]
 repo = "https://github.com/pt9999/fixlang-minilib-collection.git"
-rev = "fd9fc42c1508b95198b8fd6b866f544f7086e332"
+rev = "4f4b36e9a2067779cb8be50675ac7aab1807714c"
 
 [[dependencies]]
 name = "minilib-common"
-version = "0.13.0"
-path = ".fixlang/deps/minilib-common_0.13.0"
+version = "0.13.3"
+path = ".fixlang/deps/minilib-common_0.13.3"
 
 [dependencies.git]
 repo = "https://github.com/pt9999/fixlang-minilib-common.git"
-rev = "d8af3860a44a3ab19ddf6a39c809b959821cbe98"
+rev = "3de246b7bb012d8794d451a0490a0ffd4f667e1d"
 
 [[dependencies]]
 name = "minilib-json"
-version = "0.6.3"
-path = ".fixlang/deps/minilib-json_0.6.3"
+version = "0.6.5"
+path = ".fixlang/deps/minilib-json_0.6.5"
 
 [dependencies.git]
 repo = "https://github.com/pt9999/fixlang-minilib-json.git"
-rev = "f2800269896156b84e5df150f8b62ee997452214"
+rev = "8dd5ff391493543fb69198fc4316e418197248d1"
 
 [[dependencies]]
 name = "minilib-text"
-version = "0.9.2"
-path = ".fixlang/deps/minilib-text_0.9.2"
+version = "0.9.4"
+path = ".fixlang/deps/minilib-text_0.9.4"
 
 [dependencies.git]
 repo = "https://github.com/pt9999/fixlang-minilib-text.git"
-rev = "7ef1a3e96e95edc5a99afd5be3c86d820a52b63b"
+rev = "3005ff49fd58ab3496a5f340d1ba8908154dd62a"
 
 [[dependencies]]
 name = "openssl"
@@ -128,12 +128,12 @@ rev = "f1d8741127d1fa5a0f7d56fe40439bd004509270"
 
 [[dependencies]]
 name = "time"
-version = "1.0.2"
-path = ".fixlang/deps/time_1.0.2"
+version = "1.1.0"
+path = ".fixlang/deps/time_1.1.0"
 
 [dependencies.git]
 repo = "https://github.com/tttmmmyyyy/fixlang-time.git"
-rev = "7af8a5c115e7437f94dcb4353807c03d816856f6"
+rev = "e9548828dd4926db00b1b0c3d387eaff60a5451d"
 
 [[dependencies]]
 name = "url"
